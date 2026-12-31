@@ -1,0 +1,1302 @@
+npx create-next-app@14 class-connect
+cd class-connect
+npm install matrix-js-sdk
+class-connect/
+├── app/
+│   ├── api/
+│   │   └── admin/
+│   │       └── users/
+│   │           └── route.js
+│   ├── page.jsx
+│   ├── layout.jsx
+│   └── globals.css
+├── .env.local
+└── package.json
+NEXT_PUBLIC_MATRIX_HOMESERVER=http://localhost:8008
+NEXT_PUBLIC_MATRIX_SERVER=localhost
+
+MATRIX_HOMESERVER_INTERNAL=http://synapse:8008
+MATRIX_SERVER_NAME=localhost
+
+FOUNDER_SECRET=CHANGE_THIS_TO_A_LONG_RANDOM_SECRET
+SYNAPSE_ADMIN_TOKEN=YOUR_SYNAPSE_ADMIN_ACCESS_TOKEN
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import { createClient } from "matrix-js-sdk";
+
+const HOMESERVER =
+  process.env.NEXT_PUBLIC_MATRIX_HOMESERVER || "http://localhost:8008";
+
+export default function Home() {
+  const [client, setClient] = useState(null);
+  const [user, setUser] = useState("");
+  const [password, setPassword] = useState("");
+  const [loggedIn, setLoggedIn] = useState(false);
+  const [rooms, setRooms] = useState([]);
+  const [activeRoom, setActiveRoom] = useState("");
+  const [messages, setMessages] = useState([]);
+  const [message, setMessage] = useState("");
+  const [replyTo, setReplyTo] = useState(null);
+  const [newRoomName, setNewRoomName] = useState("");
+  const [inviteUsers, setInviteUsers] = useState("");
+  const [showCreate, setShowCreate] = useState(false);
+  const [status, setStatus] = useState("Not connected");
+  const [displayName, setDisplayName] = useState("");
+  const fileInput = useRef(null);
+  const bottomRef = useRef(null);
+
+  function updateRooms(matrixClient) {
+    const joined = matrixClient.getRooms().map((room) => ({
+      id: room.roomId,
+      name: room.name || room.roomId,
+    }));
+    setRooms(joined);
+  }
+
+  function updateMessages(matrixClient, roomId) {
+    const room = matrixClient.getRoom(roomId);
+    if (!room) return;
+
+    const events = room.getLiveTimeline().getEvents();
+
+    setMessages(
+      events
+        .filter((event) => event.getType() === "m.room.message")
+        .map((event) => ({
+          id: event.getId(),
+          sender: event.getSender(),
+          content: event.getContent(),
+          timestamp: event.getTs(),
+        }))
+    );
+  }
+
+  async function startMatrix(accessToken, userId, deviceId) {
+    const matrixClient = createClient({
+      baseUrl: HOMESERVER,
+      accessToken,
+      userId,
+      deviceId,
+    });
+
+    await matrixClient.initRustCrypto();
+
+    matrixClient.on("sync", (state) => {
+      if (state === "PREPARED" || state === "SYNCING") {
+        setStatus("Connected");
+        updateRooms(matrixClient);
+      }
+    });
+
+    matrixClient.on("Room.timeline", (event, room) => {
+      if (room && room.roomId === activeRoom) {
+        updateMessages(matrixClient, room.roomId);
+      }
+      updateRooms(matrixClient);
+    });
+
+    matrixClient.startClient({ initialSyncLimit: 30 });
+
+    setClient(matrixClient);
+    setUser(userId);
+    setDisplayName(userId);
+    setLoggedIn(true);
+    localStorage.setItem(
+      "class-connect-session",
+      JSON.stringify({ accessToken, userId, deviceId })
+    );
+  }
+
+  useEffect(() => {
+    const saved = localStorage.getItem("class-connect-session");
+    if (!saved) return;
+
+    try {
+      const session = JSON.parse(saved);
+      startMatrix(
+        session.accessToken,
+        session.userId,
+        session.deviceId
+      ).catch(() => {
+        localStorage.removeItem("class-connect-session");
+      });
+    } catch {
+      localStorage.removeItem("class-connect-session");
+    }
+
+    return () => {
+      // The client is stopped when the user logs out.
+    };
+    // Restore the saved session once.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (client && activeRoom) {
+      updateMessages(client, activeRoom);
+    } else {
+      setMessages([]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [client, activeRoom]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages]);
+
+  async function login(event) {
+    event.preventDefault();
+    setStatus("Signing in...");
+
+    try {
+      const temporaryClient = createClient({ baseUrl: HOMESERVER });
+
+      const result = await temporaryClient.login("m.login.password", {
+        user,
+        password,
+        initial_device_display_name: "CLASS CONNECT",
+      });
+
+      await startMatrix(
+        result.access_token,
+        result.user_id,
+        result.device_id
+      );
+
+      setPassword("");
+    } catch (error) {
+      console.error(error);
+      setStatus("Login failed. Check your details and server.");
+    }
+  }
+
+  async function sendMessage(event) {
+    event.preventDefault();
+
+    if (!client || !activeRoom || !message.trim()) return;
+
+    const content = {
+      msgtype: "m.text",
+      body: message.trim(),
+    };
+
+    if (replyTo) {
+      content["m.relates_to"] = {
+        "m.in_reply_to": {
+          event_id: replyTo.id,
+        },
+      };
+    }
+
+    try {
+      await client.sendEvent(
+        activeRoom,
+        "m.room.message",
+        content
+      );
+      setMessage("");
+      setReplyTo(null);
+    } catch (error) {
+      console.error(error);
+      alert("Message could not be sent.");
+    }
+  }
+
+  async function createEncryptedRoom(event) {
+    event.preventDefault();
+    if (!client || !newRoomName.trim()) return;
+
+    const invite = inviteUsers
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean);
+
+    try {
+      const result = await client.createRoom({
+        name: newRoomName.trim(),
+        invite,
+        preset: "private_chat",
+        is_direct: invite.length === 1,
+        initial_state: [
+          {
+            type: "m.room.encryption",
+            state_key: "",
+            content: {
+              algorithm: "m.megolm.v1.aes-sha2",
+            },
+          },
+        ],
+      });
+
+      setShowCreate(false);
+      setNewRoomName("");
+      setInviteUsers("");
+      setActiveRoom(result.room_id);
+      updateRooms(client);
+    } catch (error) {
+      console.error(error);
+      alert("Could not create the encrypted room.");
+    }
+  }
+
+  async function sendAttachment(file) {
+    if (!client || !activeRoom || !file) return;
+
+    try {
+      // Matrix SDK encrypts media when sending into an encrypted room.
+      await client.sendFile(
+        activeRoom,
+        file,
+        undefined,
+        { name: file.name }
+      );
+    } catch (error) {
+      console.error(error);
+      alert("File upload failed.");
+    }
+  }
+
+  async function logout() {
+    try {
+      if (client) {
+        await client.logout();
+        client.stopClient();
+      }
+    } catch (error) {
+      console.error(error);
+    }
+
+    localStorage.removeItem("class-connect-session");
+    setClient(null);
+    setLoggedIn(false);
+    setRooms([]);
+    setMessages([]);
+    setActiveRoom("");
+    setPassword("");
+    setStatus("Logged out");
+  }
+
+  function changeProfileName(event) {
+    const value = event.target.value;
+    setDisplayName(value);
+    if (client) {
+      client.setDisplayName(value).catch(console.error);
+    }
+  }
+
+  if (!loggedIn) {
+    return (
+      <main className="login-screen">
+        <form className="login-card" onSubmit={login}>
+          <div className="brand-mark">CC</div>
+          <h1>CLASS CONNECT</h1>
+          <p>Your old classmates. One private space.</p>
+
+          <label>Matrix username</label>
+          <input
+            value={user}
+            onChange={(e) => setUser(e.target.value)}
+            placeholder="@username:localhost"
+            required
+          />
+
+          <label>Password</label>
+          <input
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder="Your password"
+            required
+          />
+
+          <button className="primary-button" type="submit">
+            Sign in
+          </button>
+
+          <small>{status}</small>
+          <p className="login-note">
+            Accounts are created by the CLASS CONNECT founder.
+          </p>
+        </form>
+      </main>
+    );
+  }
+
+  return (
+    <main className="app-shell">
+      <aside className="sidebar">
+        <div className="sidebar-brand">
+          <div className="brand-mark small">CC</div>
+          <div>
+            <h2>CLASS CONNECT</h2>
+            <span>Friends stay connected</span>
+          </div>
+        </div>
+
+        <div className="profile-panel">
+          <div className="avatar">
+            {(displayName || user).slice(0, 1).toUpperCase()}
+          </div>
+          <div className="profile-details">
+            <strong>{displayName || user}</strong>
+            <span className="online-status">● {status}</span>
+          </div>
+        </div>
+
+        <label className="field-label">Your display name</label>
+        <input
+          className="sidebar-input"
+          value={displayName}
+          onChange={changeProfileName}
+          placeholder="Your name"
+        />
+
+        <div className="chat-heading">
+          <h3>Conversations</h3>
+          <button
+            className="add-button"
+            onClick={() => setShowCreate(!showCreate)}
+            title="Create a conversation"
+          >
+            +
+          </button>
+        </div>
+
+        {showCreate && (
+          <form className="create-room" onSubmit={createEncryptedRoom}>
+            <input
+              value={newRoomName}
+              onChange={(e) => setNewRoomName(e.target.value)}
+              placeholder="Conversation name"
+              required
+            />
+            <input
+              value={inviteUsers}
+              onChange={(e) => setInviteUsers(e.target.value)}
+              placeholder="@friend:localhost, @friend2:localhost"
+            />
+            <button className="primary-button" type="submit">
+              Create encrypted chat
+            </button>
+          </form>
+        )}
+
+        <div className="room-list">
+          {rooms.map((room) => (
+            <button
+              key={room.id}
+              className={`room-button ${
+                activeRoom === room.id ? "selected" : ""
+              }`}
+              onClick={() => setActiveRoom(room.id)}
+            >
+              <span className="room-avatar">
+                {room.name.slice(0, 1).toUpperCase()}
+              </span>
+              <span className="room-name">{room.name}</span>
+            </button>
+          ))}
+          {rooms.length === 0 && (
+            <p className="empty-rooms">No conversations yet.</p>
+          )}
+        </div>
+
+        <button className="logout-button" onClick={logout}>
+          Sign out
+        </button>
+      </aside>
+
+      <section className="chat-panel">
+        {activeRoom ? (
+          <>
+            <header className="chat-header">
+              <div>
+                <h2>
+                  {rooms.find((room) => room.id === activeRoom)?.name ||
+                    "Conversation"}
+                </h2>
+                <span>End-to-end encrypted room</span>
+              </div>
+              <span className="lock-label">🔒 Encrypted</span>
+            </header>
+
+            <div className="messages-area">
+              {messages.map((item) => {
+                const isMine = item.sender === user;
+                const relation = item.content?.["m.relates_to"];
+                const replyEventId = relation?.["m.in_reply_to"]?.event_id;
+                const repliedMessage = messages.find(
+                  (candidate) => candidate.id === replyEventId
+                );
+
+                return (
+                  <article
+                    key={item.id}
+                    id={`message-${item.id}`}
+                    className={`message-row ${isMine ? "mine" : ""}`}
+                  >
+                    <div className="message-bubble">
+                      {!isMine && (
+                        <span className="sender-name">{item.sender}</span>
+                      )}
+
+                      {repliedMessage && (
+                        <button
+                          className="reply-preview"
+                          onClick={() =>
+                            document
+                              .getElementById(
+                                `message-${repliedMessage.id}`
+                              )
+                              ?.scrollIntoView({ behavior: "smooth" })
+                          }
+                        >
+                          <strong>Replying to {repliedMessage.sender}</strong>
+                          <span>{repliedMessage.content.body}</span>
+                        </button>
+                      )}
+
+                      {item.content?.msgtype === "m.text" && (
+                        <p>{item.content.body}</p>
+                      )}
+
+                      {(item.content?.msgtype === "m.image" ||
+                        item.content?.msgtype === "m.video" ||
+                        item.content?.msgtype === "m.file") && (
+                        <p>
+                          📎 {item.content.body || "Shared attachment"}
+                        </p>
+                      )}
+
+                      <div className="message-footer">
+                        <time>
+                          {new Date(item.timestamp).toLocaleTimeString([], {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}
+                        </time>
+                        <button
+                          className="reply-button"
+                          onClick={() => setReplyTo(item)}
+                          title="Reply"
+                        >
+                          ↩ Reply
+                        </button>
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+              <div ref={bottomRef} />
+            </div>
+
+            {replyTo && (
+              <div className="replying-bar">
+                <div>
+                  <strong>Replying to {replyTo.sender}</strong>
+                  <span>{replyTo.content.body}</span>
+                </div>
+                <button onClick={() => setReplyTo(null)}>✕</button>
+              </div>
+            )}
+
+            <form className="composer" onSubmit={sendMessage}>
+              <button
+                type="button"
+                className="attach-button"
+                onClick={() => fileInput.current?.click()}
+                title="Attach a photo or video"
+              >
+                +
+              </button>
+
+              <input
+                ref={fileInput}
+                type="file"
+                accept="image/*,video/*"
+                hidden
+                onChange={(e) => {
+                  sendAttachment(e.target.files?.[0]);
+                  e.target.value = "";
+                }}
+              />
+
+              <input
+                value={message}
+                onChange={(e) => setMessage(e.target.value)}
+                placeholder="Write a message..."
+              />
+
+              <button className="send-button" type="submit">
+                Send
+              </button>
+            </form>
+          </>
+        ) : (
+          <div className="welcome-panel">
+            <div className="welcome-icon">✦</div>
+            <h1>Welcome back.</h1>
+            <p>Select a conversation or create a new encrypted group.</p>
+            <button
+              className="primary-button"
+              onClick={() => setShowCreate(true)}
+            >
+              Start a conversation
+            </button>
+          </div>
+        )}
+      </section>
+    </main>
+  );
+}
+              @import url("https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&display=swap");
+
+:root {
+  --background: #0b1020;
+  --panel: #111a2e;
+  --panel-light: #18243b;
+  --accent: #8b7cff;
+  --accent-light: #b1a7ff;
+  --text: #f5f5ff;
+  --muted: #8994ad;
+  --border: rgba(255,255,255,.08);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--background);
+  color: var(--text);
+  font-family: "DM Sans", sans-serif;
+}
+
+button, input {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+.login-screen {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background:
+    radial-gradient(circle at 20% 20%, #28245a 0, transparent 35%),
+    radial-gradient(circle at 80% 80%, #172b4a 0, transparent 35%),
+    var(--background);
+}
+
+.login-card {
+  width: min(100%, 420px);
+  padding: 40px;
+  border: 1px solid var(--border);
+  border-radius: 24px;
+  background: rgba(17, 26, 46, .94);
+  box-shadow: 0 30px 100px rgba(0,0,0,.4);
+}
+
+.brand-mark {
+  width: 60px;
+  height: 60px;
+  display: grid;
+  place-items: center;
+  border-radius: 18px;
+  background: linear-gradient(135deg, #9a8cff, #5a4de0);
+  color: white;
+  font-size: 21px;
+  font-weight: 800;
+  box-shadow: 0 8px 30px rgba(139,124,255,.25);
+}
+
+.login-card h1 {
+  font-size: 25px;
+  letter-spacing: 2px;
+  margin: 24px 0 8px;
+}
+
+.login-card > p {
+  color: var(--muted);
+  margin-bottom: 30px;
+}
+
+.login-card label,
+.field-label {
+  display: block;
+  color: #c3cbe0;
+  font-size: 12px;
+  margin: 16px 0 8px;
+}
+
+.login-card input,
+.sidebar-input,
+.create-room input {
+  width: 100%;
+  padding: 14px;
+  color: white;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  outline: none;
+  background: #0b1427;
+}
+
+input:focus {
+  border-color: var(--accent);
+}
+
+.primary-button,
+.send-button {
+  border: 0;
+  border-radius: 11px;
+  padding: 13px 18px;
+  color: white;
+  font-weight: 700;
+  background: linear-gradient(135deg, #9285ff, #6253e8);
+}
+
+.login-card .primary-button {
+  width: 100%;
+  margin-top: 22px;
+}
+
+.login-card small {
+  display: block;
+  text-align: center;
+  color: var(--muted);
+  margin-top: 15px;
+}
+
+.login-note {
+  font-size: 12px;
+  text-align: center;
+  margin-bottom: 0 !important;
+}
+
+.app-shell {
+  height: 100dvh;
+  display: grid;
+  grid-template-columns: 320px minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.sidebar {
+  background: #10192b;
+  border-right: 1px solid var(--border);
+  padding: 22px 16px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.sidebar-brand,
+.profile-panel {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.brand-mark.small {
+  width: 43px;
+  height: 43px;
+  border-radius: 13px;
+  font-size: 15px;
+}
+
+.sidebar-brand h2 {
+  margin: 0;
+  font-size: 14px;
+  letter-spacing: 1px;
+}
+
+.sidebar-brand span,
+.profile-details span {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.profile-panel {
+  margin-top: 30px;
+  padding: 14px;
+  border-radius: 15px;
+  background: var(--panel-light);
+}
+
+.avatar,
+.room-avatar {
+  width: 39px;
+  height: 39px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #9b8dff, #4e8ddc);
+  font-weight: 800;
+}
+
+.profile-details {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.profile-details strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.online-status {
+  color: #6ed6a2 !important;
+}
+
+.chat-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 30px 4px 12px;
+}
+
+.chat-heading h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.add-button,
+.attach-button {
+  border: 0;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  color: white;
+  background: var(--panel-light);
+  font-size: 22px;
+}
+
+.create-room {
+  display: grid;
+  gap: 9px;
+  margin-bottom: 15px;
+}
+
+.create-room .primary-button {
+  font-size: 12px;
+}
+
+.room-list {
+  overflow-y: auto;
+}
+
+.room-button {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 11px;
+  margin: 4px 0;
+  border: 0;
+  border-radius: 12px;
+  text-align: left;
+  color: white;
+  background: transparent;
+}
+
+.room-button:hover,
+.room-button.selected {
+  background: #202d48;
+}
+
+.room-avatar {
+  width: 38px;
+  height: 38px;
+  background: #303c64;
+}
+
+.room-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+
+.empty-rooms {
+  color: var(--muted);
+  font-size: 12px;
+  padding: 10px;
+}
+
+.logout-button {
+  margin-top: auto;
+  padding: 13px;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  color: #ff9caa;
+  background: transparent;
+}
+
+.chat-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background:
+    radial-gradient(circle at 50% 20%, rgba(86,78,160,.09), transparent 45%),
+    #0c1425;
+}
+
+.chat-header {
+  min-height: 83px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 17px 26px;
+  border-bottom: 1px solid var(--border);
+}
+
+.chat-header h2 {
+  margin: 0 0 5px;
+  font-size: 17px;
+}
+
+.chat-header span {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.chat-header .lock-label {
+  color: #8be2b0;
+}
+
+.messages-area {
+  flex: 1;
+  overflow-y: auto;
+  padding: 25px;
+}
+
+.message-row {
+  display: flex;
+  justify-content: flex-start;
+  margin-bottom: 15px;
+}
+
+.message-row.mine {
+  justify-content: flex-end;
+}
+
+.message-bubble {
+  max-width: min(75%, 560px);
+  padding: 12px 15px 8px;
+  border: 1px solid var(--border);
+  border-radius: 16px 16px 16px 4px;
+  background: #1a2942;
+  overflow-wrap: anywhere;
+}
+
+.mine .message-bubble {
+  border-radius: 16px 16px 4px 16px;
+  background: #5145a8;
+}
+
+.sender-name {
+  display: block;
+  color: #c2baff;
+  font-size: 11px;
+  margin-bottom: 5px;
+}
+
+.message-bubble p {
+  margin: 0;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+.message-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.message-footer time {
+  font-size: 10px;
+  color: #c4c4d7;
+}
+
+.reply-button {
+  border: 0;
+  color: #ddd7ff;
+  background: transparent;
+  font-size: 10px;
+}
+
+.reply-preview {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px;
+  margin-bottom: 9px;
+  border: 0;
+  border-left: 3px solid var(--accent-light);
+  border-radius: 5px;
+  text-align: left;
+  color: white;
+  background: rgba(0,0,0,.18);
+}
+
+.reply-preview span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.replying-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 11px 22px;
+  border-top: 1px solid var(--border);
+  background: #17223a;
+}
+
+.replying-bar div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.replying-bar span {
+  color: var(--muted);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.replying-bar button {
+  color: white;
+  border: 0;
+  background: transparent;
+}
+
+.composer {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 17px 22px;
+  border-top: 1px solid var(--border);
+}
+
+.composer input:not([type="file"]) {
+  min-width: 0;
+  flex: 1;
+  padding: 14px 17px;
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  color: white;
+  background: #17243a;
+  outline: none;
+}
+
+.welcome-panel {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  text-align: center;
+  padding: 25px;
+}
+
+.welcome-icon {
+  width: 75px;
+  height: 75px;
+  display: grid;
+  place-items: center;
+  border-radius: 24px;
+  background: #292653;
+  color: #b8adff;
+  font-size: 35px;
+}
+
+.welcome-panel h1 {
+  margin-bottom: 5px;
+}
+
+.welcome-panel p {
+  color: var(--muted);
+  margin-bottom: 24px;
+}
+
+@media (max-width: 700px) {
+  .app-shell {
+    grid-template-columns: 1fr;
+    grid-template-rows: 42% 58%;
+  }
+
+  .sidebar {
+    padding: 12px;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .sidebar-brand {
+    gap: 9px;
+  }
+
+  .profile-panel {
+    margin-top: 12px;
+    padding: 8px;
+  }
+
+  .field-label,
+  .sidebar-input {
+    display: none;
+  }
+
+  .chat-heading {
+    margin: 12px 4px 6px;
+  }
+
+  .room-list {
+    display: flex;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  .room-button {
+    width: auto;
+    min-width: 115px;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .room-name {
+    max-width: 100px;
+  }
+
+  .logout-button {
+    display: none;
+  }
+
+  .chat-header {
+    min-height: 65px;
+    padding: 12px 15px;
+  }
+
+  .messages-area {
+    padding: 14px;
+  }
+
+  .message-bubble {
+    max-width: 88%;
+  }
+
+  .composer {
+    padding: 10px;
+    gap: 7px;
+  }
+
+  .composer input:not([type="file"]) {
+    padding: 12px;
+  }
+
+  .send-button {
+    padding: 12px;
+  }
+}
+              import "./globals.css";
+
+export const metadata = {
+  title: "CLASS CONNECT",
+  description: "A private space for old classmates.",
+};
+
+export default function RootLayout({ children }) {
+  return (
+    <html lang="en">
+      <body>{children}</body>
+    </html>
+  );
+}
+              import { NextResponse } from "next/server";
+
+export async function POST(request) {
+  try {
+    const suppliedSecret = request.headers.get("x-founder-secret");
+    const founderSecret = process.env.FOUNDER_SECRET;
+
+    if (!founderSecret || suppliedSecret !== founderSecret) {
+      return NextResponse.json(
+        { error: "Unauthorized" },
+        { status: 401 }
+      );
+    }
+
+    const { username, password, displayName } = await request.json();
+
+    if (
+      typeof username !== "string" ||
+      !/^[a-z0-9._=-]{1,32}$/i.test(username)
+    ) {
+      return NextResponse.json(
+        { error: "Invalid username" },
+        { status: 400 }
+      );
+    }
+
+    if (typeof password !== "string" || password.length < 12) {
+      return NextResponse.json(
+        { error: "Password must contain at least 12 characters" },
+        { status: 400 }
+      );
+    }
+
+    const serverName = process.env.MATRIX_SERVER_NAME;
+    const adminToken = process.env.SYNAPSE_ADMIN_TOKEN;
+    const homeserver =
+      process.env.MATRIX_HOMESERVER_INTERNAL ||
+      "http://localhost:8008";
+
+    if (!serverName || !adminToken) {
+      return NextResponse.json(
+        { error: "Server administration is not configured" },
+        { status: 500 }
+      );
+    }
+
+    const matrixId = `@${username}:${serverName}`;
+
+    const response = await fetch(
+      `${homeserver}/_synapse/admin/v2/users/${encodeURIComponent(matrixId)}`,
+      {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          password,
+          displayname:
+            typeof displayName === "string"
+              ? displayName.slice(0, 60)
+              : username,
+          admin: false,
+          deactivated: false,
+        }),
+        cache: "no-store",
+      }
+    );
+
+    const result = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      return NextResponse.json(
+        { error: result.error || "Could not create account" },
+        { status: response.status }
+      );
+    }
+
+    return NextResponse.json({
+      success: true,
+      userId: matrixId,
+    });
+  } catch (error) {
+    console.error("Account creation error:", error);
+
+    return NextResponse.json(
+      { error: "Internal server error" },
+      { status: 500 }
+    );
+  }
+}
+      {
+  "username": "student01",
+  "password": "A-Long-Unique-Password-123",
+  "displayName": "Student One"
+}
+      services:
+  synapse:
+    image: matrixdotorg/synapse:latest
+    container_name: class-connect-synapse
+    restart: unless-stopped
+    volumes:
+      - ./synapse-data:/data
+    ports:
+      - "8008:8008"
+    environment:
+      SYNAPSE_SERVER_NAME: localhost
+      SYNAPSE_REPORT_STATS: "no"
+      server_name: "localhost"
+
+public_baseurl: "http://localhost:8008/"
+
+pid_file: /data/homeserver.pid
+
+listeners:
+  - port: 8008
+    tls: false
+    type: http
+    x_forwarded: true
+    bind_addresses:
+      - "0.0.0.0"
+    resources:
+      - names:
+          - client
+          - federation
+        compress: false
+
+database:
+  name: sqlite3
+  args:
+    database: /data/homeserver.db
+
+enable_registration: false
+
+enable_registration_without_verification: false
+
+report_stats: false
+
+signing_key_path: "/data/localhost.signing.key"
+
+media_store_path: /data/media_store
+      mkdir synapse-data
+      docker run -it --rm -v "$(pwd)/synapse-data:/data" -e SYNAPSE_SERVER_NAME=localhost -e SYNAPSE_REPORT_STATS=no matrixdotorg/synapse:latest generate
+      docker conpm run devmpose up -d
+      const activeRoomRef = useRef("");
+const touchStartX = useRef(0);
+      useEffect(() => {
+  activeRoomRef.current = activeRoom;
+
+  if (client && activeRoom) {
+    updateMessages(client, activeRoom);
+  } else {
+    setMessages([]);
+  }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+}, [client, activeRoom]);
+      if (room &&if (room && room.roomId === activeRoomRef.current) { room.roomId === activeRoom) {
+      onTouchStart={(event) => {
+  touchStartX.current = event.touches[0].clientX;
+}}
+
+onTouchEnd={(event) => {
+  const distance =
+    event.changedTouches[0].clientX - touchStartX.current;
+
+  if (distance > 60) {
+    setReplyTo(item);
+  }
+}}
+      
+      
+      
+      
